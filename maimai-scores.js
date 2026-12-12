@@ -764,8 +764,8 @@ const snap = {
 t,
 r: player.rating || ratingInfo.total,
 c: ratingInfo.total,
-n15: Math.round(avg(new15, "rating") * 100) / 100,
-b35: Math.round(avg(old35, "rating") * 100) / 100,
+n15: Math.round(sum(new15, "rating") / 15 * 100) / 100,
+b35: Math.round(sum(old35, "rating") / 35 * 100) / 100,
 parts: [ratingInfo.new15, ratingInfo.old35],
 best: old35.map(row),
 news: new15.map(row),
@@ -978,6 +978,26 @@ syncNote = "同步失败：" + e.message + "。已保存在本机，下次运行
 }
 }
 await recordAndSync(false);
+const changeBlocks = (rows, more) => {
+const byV = (p, q) => q.v - p.v;
+const ins = rows.filter((r) => r.kind === "in").sort(byV), outs = rows.filter((r) => r.kind === "out").sort(byV);
+const NAMES = { best: "BEST35", news: "NEW15" };
+const swaps = [], fill = [];
+[...new Set([...ins, ...outs].map((r) => r.fr))].forEach((fr) => {
+const a = ins.filter((r) => r.fr === fr), b = outs.filter((r) => r.fr === fr);
+if (b.length) swaps.push({ head: ["进入 " + (NAMES[fr] || fr), "被挤出"], rows: b.map((r, i) => [a[i] || null, r]) });
+fill.push(...a.slice(b.length));
+});
+fill.sort(byV);
+const rank = (b) => (/NEW/.test(b.head[0]) ? 1 : /P-SCORE/.test(b.head[0]) ? 2 : 0); // BEST → NEW → P-SCORE
+swaps.sort((x, y) => rank(x) - rank(y));
+const flow = (list) => list.filter((_, i) => i % 2 === 0).map((r, i) => [r, list[i * 2 + 1] || null]);
+return [
+...swaps,
+{ head: ["填入空位（枠还没满，没有挤出别的歌）"], rows: flow(fill) },
+{ head: ["提升"], rows: flow(rows.filter((r) => r.kind === "up")), more },
+].filter((b) => b.rows.length || b.more);
+};
 const HW = 1200, HP = 32;
 const newCanvas = (w, h) => {
 const cv = document.createElement("canvas");
@@ -1262,14 +1282,14 @@ return parts.join(" · ");
 const ups = [];
 b.forEach((e, k) => {
 const o = a.get(k);
-if (!o) { rows.push({ side: "L", e, color: GOOD, right: "新进 " + e[3], sub: diffText(k, null, e) }); return; }
+if (!o) { rows.push({ side: "L", kind: "in", fr: last.best.includes(e) ? "best" : "news", v: e[3], e, color: GOOD, right: "新进 " + e[3], sub: diffText(k, null, e) }); return; }
 const dr = e[3] - o[3];
 if (e[2] > o[2] || FC_RANK[e[4]] > FC_RANK[o[4]] || dr > 0) ups.push({ e, k, o, dr });
 });
 ups.sort((p, q) => q.dr - p.dr);
 upMore = Math.max(0, ups.length - 10);
-ups.slice(0, 10).forEach(({ e, k, o, dr }) => rows.push({ side: "L", e, color: dr > 0 ? C["SSS+"] : C.muted, right: dr > 0 ? `${o[3]} → ${e[3]}（+${dr}）` : `${e[3]}（rating 不变）`, sub: diffText(k, o, e) }));
-a.forEach((e, k) => { if (!b.has(k)) rows.push({ side: "R", e, color: "#ff8a8a", right: "移出 " + e[3] }); });
+ups.slice(0, 10).forEach(({ e, k, o, dr }) => rows.push({ side: "L", kind: "up", e, color: dr > 0 ? C["SSS+"] : C.muted, right: dr > 0 ? `${o[3]} → ${e[3]}（+${dr}）` : `${e[3]}（rating 不变）`, sub: diffText(k, o, e) }));
+a.forEach((e, k) => { if (!b.has(k)) rows.push({ side: "R", kind: "out", fr: prev.best.includes(e) ? "best" : "news", v: e[3], e, color: "#ff8a8a", right: "移出 " + e[3] }); });
 }
 const listed = onlyRating ? updates.filter((u) => changedAccount(u, impact.get(u))) : updates;
 const recent = listed.slice(-20).reverse(); // 时间段内最近的 20 次
@@ -1279,9 +1299,11 @@ const at = recent.findIndex((u) => u.t <= s.t);
 if (at >= 0) seps.push({ at, s });
 else if (recent.length && listed.length <= recent.length) seps.push({ at: recent.length, s });
 });
-const ROW = 34, SUBROW = 20, PB_ROW = 58, SEP_ROW = 44;
-const colRows = (side) => rows.filter((r) => r.side === side).reduce((a, r) => a + ROW + (r.sub ? SUBROW : 0), 0);
-const changeH = Math.max(colRows("L") + (upMore ? ROW : 0), colRows("R"), ROW);
+const ROW = 34, SUBROW = 20, PB_ROW = 58, SEP_ROW = 44, BLOCK_HEAD = 30, BLOCK_GAP = 10;
+const blocks = changeBlocks(rows, upMore);
+const rowH = (r) => (r ? ROW + (r.sub ? SUBROW : 0) : 0);
+const blockH = (b) => BLOCK_HEAD + b.rows.reduce((a, [l, r]) => a + Math.max(rowH(l), rowH(r)), 0) + (b.more ? ROW : 0);
+const changeH = blocks.length ? blocks.reduce((a, b) => a + blockH(b) + BLOCK_GAP, 0) - BLOCK_GAP : ROW;
 const H = 150 + 380 + 30 + 86 + changeH + 30 + 64 + Math.max(recent.length, 1) * PB_ROW + seps.length * SEP_ROW + 50;
 const { cv, ctx } = newCanvas(HW, H);
 ctx.fillStyle = C.accent;
@@ -1418,14 +1440,24 @@ ctx.fillStyle = C.muted;
 ctx.fillText("和上次相比没有变化", HP, y);
 } else {
 let yy = y;
-rows.filter((r) => r.side === "L").forEach((r) => { yy += rowText(HP, yy, r); });
-if (upMore) {
+const rx2 = HP + colW + 24;
+blocks.forEach((b) => {
+ctx.font = f(700, 13);
+ctx.fillStyle = C.muted;
+ctx.fillText(b.head[0], HP, yy - 6);
+if (b.head[1]) ctx.fillText(b.head[1], rx2, yy - 6);
+ctx.fillStyle = "#ffffff1f";
+ctx.fillRect(HP, yy + 2, HW - HP * 2, 1);
+yy += BLOCK_HEAD;
+b.rows.forEach(([l, r]) => { if (l) rowText(HP, yy, l); if (r) rowText(rx2, yy, r); yy += Math.max(rowH(l), rowH(r)); });
+if (b.more) {
 ctx.fillStyle = C.muted;
 ctx.font = f(500, 15);
-ctx.fillText(`另有 ${upMore} 首提升`, HP, yy);
+ctx.fillText(`另有 ${b.more} 首提升`, HP, yy);
+yy += ROW;
 }
-yy = y;
-rows.filter((r) => r.side === "R").forEach((r) => { yy += rowText(HP + colW + 24, yy, r); });
+yy += BLOCK_GAP;
+});
 }
 y += changeH;
 y += 6;
