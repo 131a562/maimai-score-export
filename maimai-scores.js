@@ -14,6 +14,7 @@ const SYNC_URL_RAW = "https://otoge-sync.131a562-index01.workers.dev"; // build.
 const SYNC_URL = TEST ? TEST.syncUrl || "" : /^https?:\/\//.test(SYNC_URL_RAW) ? SYNC_URL_RAW : "";
 const DASH_SRC = (TEST && TEST.dashSrc) || "https://131a562.github.io/sbga-dashboard/src/";
 const sharedLoading = Promise.all(["draw-maimai.js", "sync.js"].map((f) => import(`${DASH_SRC}${f}?t=${Date.now()}`))).catch((e) => e);
+const versionLoading = import(`${DASH_SRC}version.js?t=${Date.now()}`).catch(() => null);
 const ALL_DIFFS = [
 { id: 0, cls: "basic", name: "BASIC", short: "BAS", key: "bas" },
 { id: 1, cls: "advanced", name: "ADVANCED", short: "ADV", key: "adv" },
@@ -709,8 +710,15 @@ else if (prev.r == null && o.r != null) Object.assign(prev, { r: o.r, dr: o.dr }
 });
 out.obs = out.obs.filter((o) => o.t >= out.since).sort(byTime);
 const snaps = new Map();
-[...a.snaps, ...b.snaps].forEach((s) => snaps.set(s.t, s));
-out.snaps = [...snaps.values()].filter((s) => s.t >= out.since).sort(byTime);
+[...a.snaps, ...b.snaps].forEach((s) => snaps.set((s.vu ? "vu|" : "") + s.t, s));
+const merged = [...snaps.values()].filter((s) => s.t >= out.since).sort((x, y) => byTime(x, y) || (x.vu ? -1 : y.vu ? 1 : 0));
+let shifted = false;
+out.snaps = merged.filter((s) => {
+if (!s.vu) { shifted = false; return true; }
+if (shifted) return false;
+shifted = true;
+return true;
+});
 return out;
 }
 const ratingOfState = (k, st) => {
@@ -762,7 +770,7 @@ parts: [ratingInfo.new15, ratingInfo.old35],
 best: old35.map(row),
 news: new15.map(row),
 };
-const last = hist.snaps[hist.snaps.length - 1];
+const last = hist.snaps.filter((s) => !s.vu).pop();
 if (!(sameSnap(last, snap) && last.t.slice(0, 10) === t.slice(0, 10))) hist.snaps.push(snap);
 return hist;
 }
@@ -797,8 +805,9 @@ groups.get(i).push(u);
 });
 groups.forEach((list, i) => {
 const prev = snaps[i], next = hasRows(snaps[i + 1]) ? snaps[i + 1] : null;
-const nextBest = next ? new Set(next.best.map(rowKey)) : null;
-const nextNew = next ? new Set(next.news.map(rowKey)) : null;
+const real = next && !next.vu ? next : null;
+const nextBest = real ? new Set(real.best.map(rowKey)) : null;
+const nextNew = real ? new Set(real.news.map(rowKey)) : null;
 const st = fromSnap(prev);
 const s0 = sum(st);
 const lastPush = new Map();
@@ -812,14 +821,15 @@ const frame = nextBest && nextBest.has(u.k) ? "best" : nextNew && nextNew.has(u.
 : st.best.has(u.k) ? "best" : st.news.has(u.k) ? "news" : newVersions().includes(c.version_idx) ? "news" : "best";
 const before = sum(st);
 const res = { frame: frame === "best" ? "BEST35" : "NEW15" };
-const inNext = next ? nextBest.has(u.k) || nextNew.has(u.k) : null;
+const inNext = real ? nextBest.has(u.k) || nextNew.has(u.k) : null;
 if (inNext === false && !st[frame].has(u.k)) Object.assign(res, { entered: false, inFrame: false });
 else Object.assign(res, put(st[frame], u.k, ratingOfState(u.k, u.after), frame === "best" ? 35 : 15, inNext === true && lastPush.get(u.k) === u));
 steps.push({ u, res, d: sum(st) - before });
 });
 const total = steps.reduce((a, x) => a + x.d, 0);
 const t0 = prev.r || s0; // 起点 = 前一个快照的游戏 Rating
-const gap = next && next.r && prev.r ? next.r - (t0 + total) : 0;
+const endR = next ? (next.vu ? next.r0 : next.r) : 0;
+const gap = endR && prev.r ? endR - (t0 + total) : 0;
 let cur = t0;
 steps.forEach((x, k) => {
 x.res.ratingBefore = cur; // 这次推分前后的账号 Rating
@@ -931,7 +941,7 @@ syncErr = e;
 }
 }
 if (!local.since) log("历史记录从这次开始：保存当前全部已游玩谱面的成绩作为起点（之前的游玩不记）");
-const lastQuery = [...local.snaps.map((s) => s.t), ...local.obs.filter((o) => o.src === "b").map((o) => o.t)].sort().pop() || "";
+const lastQuery = [...local.snaps.filter((s) => !s.vu).map((s) => s.t), ...local.obs.filter((o) => o.src === "b").map((o) => o.t)].sort().pop() || "";
 plays = lastQuery ? plays.filter((o) => o.t >= lastQuery) : [];
 const recorded = new Set(local.obs.filter((o) => o.src === "p").map(playId));
 const seenCharts = new Set(local.obs.map(canon));
@@ -947,7 +957,9 @@ if (c) Object.assign(o, { k: histKeyOf(c), nk: nameKeyOf(c.title, c.kind, c.diff
 } catch (e) {}
 await sleep(1000);
 }
-hist = applyUpdate(local, plays);
+const versionLib = await versionLoading;
+const withShifts = (h) => { if (versionLib) h.snaps = versionLib.withVersionShifts("maimai", h.snaps, h.obs, constData); return h; };
+hist = withShifts(applyUpdate(local, plays));
 if (reset) hist.resetAt = hist.since; // 「从现在重新开始记录」：同步时，这个时间之前的记录（包括别的设备上的）都不要
 syncNote = (saveLocalHist(hist) ? "历史记录已保存在本机" : "本机存储空间不足，历史记录未保存") + playNote;
 if (!SYNC_URL) return;
@@ -958,7 +970,7 @@ return;
 if (!acc) { syncNote += "（未开启云端同步）"; return; }
 try {
 log("正在同步历史记录 ...");
-hist = await syncMerge(acc, hist);
+hist = withShifts(await syncMerge(acc, hist));
 saveLocalHist(hist);
 syncNote = "历史记录已同步（" + SYNC_GAME + "/" + acc + "）" + playNote;
 } catch (e) {
@@ -1046,6 +1058,18 @@ ctx.textAlign = "left";
 ctx.fillText(r.label, L + 6, Y(r.v) - 5);
 ctx.textAlign = "right";
 });
+(opt.marks || []).forEach((m) => {
+if (m.ms < t0 || m.ms > t1) return;
+ctx.strokeStyle = "rgba(255,255,255,0.4)";
+ctx.lineWidth = 1;
+ctx.setLineDash([6, 6]);
+ctx.beginPath(); ctx.moveTo(X(m.ms), T); ctx.lineTo(X(m.ms), B); ctx.stroke();
+ctx.setLineDash([]);
+ctx.fillStyle = C.fg;
+const right = X(m.ms) + 6 + ctx.measureText(m.label).width > R;
+ctx.textAlign = right ? "right" : "left";
+ctx.fillText(m.label, X(m.ms) + (right ? -6 : 6), T + 14);
+});
 ctx.textAlign = "center";
 ctx.fillStyle = C.muted;
 const ticks = Math.min(6, Math.max(2, Math.round((t1 - t0) / 864e5) + 1));
@@ -1115,8 +1139,16 @@ ctx.fillText(String(Math.round(v)), L - 10, Y(v) + 5);
 ctx.strokeStyle = C["SSS+"];
 ctx.lineWidth = 4;
 ctx.beginPath();
-steps.forEach((s, i) => (i ? ctx.lineTo(X(i), Y(s.v)) : ctx.moveTo(X(i), Y(s.v))));
+steps.forEach((s, i) => (i && !s.cut ? ctx.lineTo(X(i), Y(s.v)) : ctx.moveTo(X(i), Y(s.v))));
 ctx.stroke();
+steps.forEach((s, i) => {
+if (!s.cut) return;
+ctx.strokeStyle = "rgba(255,255,255,0.4)";
+ctx.lineWidth = 1;
+ctx.setLineDash([6, 6]);
+ctx.beginPath(); ctx.moveTo(X(i), y + 16); ctx.lineTo(X(i), B); ctx.stroke();
+ctx.setLineDash([]);
+});
 const every = Math.max(1, Math.ceil(70 / ((R - L) / (steps.length - 1))));
 const colW = Math.min(150, ((R - L) / (steps.length - 1)) * every - 6);
 steps.forEach((s, i) => {
@@ -1128,8 +1160,8 @@ ctx.fillStyle = GOOD;
 ctx.font = f(800, 14);
 ctx.fillText(s.top, X(i), Y(s.v) - 12);
 }
-if (i % every && i !== steps.length - 1) { ctx.textAlign = "left"; return; }
-ctx.fillStyle = C.muted;
+if (i % every && i !== steps.length - 1 && !s.cut) { ctx.textAlign = "left"; return; }
+ctx.fillStyle = s.cut ? C.fg : C.muted;
 ctx.font = f(600, 13);
 ctx.fillText(s.time, X(i), B + 22);
 if (s.song) {
@@ -1143,7 +1175,7 @@ ctx.font = f(500, 14);
 ctx.fillStyle = C["SSS+"];
 ctx.fillRect(L, y + h - 22, 18, 4);
 ctx.fillStyle = C.fg;
-ctx.fillText(`DX RATING（每次增加，共 ${steps.length - 1} 次）`, L + 24, y + h - 15);
+ctx.fillText(`DX RATING（每次增加，共 ${steps.filter((s) => !s.cut).length - 1} 次）`, L + 24, y + h - 15);
 }
 function drawRatingChange(ctx, right, y, u, size = 14) {
 const r1 = ratingOfState(u.k, u.after);
@@ -1165,16 +1197,40 @@ return right - x;
 }
 const inRange = (t, range) => (!range.from || t >= range.from) && (!range.to || t <= range.to);
 const changedAccount = (u, im) => !!im && im.delta > 0;
+const shiftsOf = () => hist.snaps.filter((s) => s.vu).sort(byTime);
+const segOf = (shifts, t) => shifts.filter((s) => s.t <= t).length;
+const mdOf = (t) => `${+t.slice(5, 7)}/${+t.slice(8, 10)}`;
+function ratingParts(shifts, from, s0, to, s1) {
+const out = [];
+let cur = from;
+for (let k = s0; k < s1; k++) {
+out.push({ d: shifts[k].r0 - cur });
+cur = shifts[k].r;
+}
+out.push({ d: to - cur });
+if (out.length > 1) out.forEach((p, i) => { p.label = out.length === 2 ? (i ? "目前版本" : "上个版本") : i ? mdOf(shifts[s0 + i - 1].t) + " 更新后" : "更新前"; });
+return out;
+}
+const fmtParts = (parts) => parts.map((p) => (p.label ? p.label + " " : "") + signedInt(p.d)).join(" · ");
 async function drawTrend(range, onlyRating) {
 const { updates: allUpdates } = derive(hist);
 const impact = accountImpact(hist, allUpdates);
 const updates = allUpdates.filter((u) => inRange(u.t, range));
 const snaps = hist.snaps;
+const shifts = shiftsOf();
 const beforeEnd = snaps.filter((s) => !range.to || s.t <= range.to);
-const last = beforeEnd[beforeEnd.length - 1];
+const last = beforeEnd.filter((s) => !s.vu).pop();
 const startSnaps = snaps.filter((s) => range.from && s.t <= range.from);
 let prev = startSnaps[startSnaps.length - 1] || beforeEnd.find((s) => inRange(s.t, range));
-if (prev === last) prev = null;
+if (prev && (!last || prev === last || prev.t > last.t)) prev = null;
+let origin = null;
+if (prev) {
+const cross = shifts.filter((s) => s !== prev && s.t > prev.t && s.t <= last.t);
+if (cross.length) {
+origin = prev;
+prev = cross[cross.length - 1];
+}
+}
 const rows = []; // {side:'L'|'R', e, color, right, sub}
 let upMore = 0;
 if (last && prev) {
@@ -1217,10 +1273,16 @@ a.forEach((e, k) => { if (!b.has(k)) rows.push({ side: "R", e, color: "#ff8a8a",
 }
 const listed = onlyRating ? updates.filter((u) => changedAccount(u, impact.get(u))) : updates;
 const recent = listed.slice(-20).reverse(); // 时间段内最近的 20 次
-const ROW = 34, SUBROW = 20, PB_ROW = 58;
+const seps = []; // [{at: 插在 recent 的第几条前面, s: 转换快照}]
+shifts.filter((s) => inRange(s.t, range)).reverse().forEach((s) => {
+const at = recent.findIndex((u) => u.t <= s.t);
+if (at >= 0) seps.push({ at, s });
+else if (recent.length && listed.length <= recent.length) seps.push({ at: recent.length, s });
+});
+const ROW = 34, SUBROW = 20, PB_ROW = 58, SEP_ROW = 44;
 const colRows = (side) => rows.filter((r) => r.side === side).reduce((a, r) => a + ROW + (r.sub ? SUBROW : 0), 0);
 const changeH = Math.max(colRows("L") + (upMore ? ROW : 0), colRows("R"), ROW);
-const H = 150 + 380 + 30 + 86 + changeH + 30 + 64 + Math.max(recent.length, 1) * PB_ROW + 50;
+const H = 150 + 380 + 30 + 86 + changeH + 30 + 64 + Math.max(recent.length, 1) * PB_ROW + seps.length * SEP_ROW + 50;
 const { cv, ctx } = newCanvas(HW, H);
 ctx.fillStyle = C.accent;
 ctx.font = f(800, 16);
@@ -1229,49 +1291,78 @@ ctx.fillStyle = C.fg;
 ctx.font = f(800, 42);
 ctx.fillText(fit(ctx, player.name || hist.name || "", 520), HP, 96);
 const all = [];
-for (const s of snaps) if (s.r) all.push([s.t, timeMs(s.t), s.r]);
+for (const s of snaps) {
+if (!s.r) continue;
+if (s.vu) {
+const k = shifts.indexOf(s);
+all.push({ t: s.t, ms: timeMs(s.t) - 1, r: s.r0, seg: k, vu: true }, { t: s.t, ms: timeMs(s.t), r: s.r, seg: k + 1, vu: true });
+} else all.push({ t: s.t, ms: timeMs(s.t), r: s.r, seg: segOf(shifts, s.t) });
+}
 for (const o of hist.obs) {
 if (o.src !== "p" || !o.r) continue;
-if (o.dr != null) all.push([o.t, timeMs(o.t) - 1, o.r - o.dr]);
-all.push([o.t, timeMs(o.t), o.r, o.n]);
+const seg = segOf(shifts, o.t);
+if (o.dr != null) all.push({ t: o.t, ms: timeMs(o.t) - 1, r: o.r - o.dr, seg });
+all.push({ t: o.t, ms: timeMs(o.t), r: o.r, n: o.n, seg });
 }
-all.sort((a, b) => a[1] - b[1]);
-const line = all.filter((p) => inRange(p[0], range));
-const before = all.filter((p) => range.from && p[0] < range.from);
+all.sort((a, b) => a.seg - b.seg || a.ms - b.ms);
+const line = all.filter((p) => inRange(p.t, range));
+const before = all.filter((p) => range.from && p.t < range.from);
 const startPt = before[before.length - 1] || line[0];
-const days = new Map();
-for (const [, ms, r] of line) {
-const d = new Date(ms);
-days.set(new Date(d.getFullYear(), d.getMonth(), d.getDate(), 12).getTime(), r);
+const segDays = new Map(); // 第几段 → Map(点的时刻 → Rating)
+for (const p of line) {
+const lo = p.seg > 0 ? timeMs(shifts[p.seg - 1].t) : -Infinity, hi = p.seg < shifts.length ? timeMs(shifts[p.seg].t) : Infinity;
+const d = new Date(p.ms);
+const at = p.vu ? timeMs(p.t) : Math.min(hi, Math.max(lo, new Date(d.getFullYear(), d.getMonth(), d.getDate(), 12).getTime()));
+if (!segDays.has(p.seg)) segDays.set(p.seg, new Map());
+segDays.get(p.seg).set(at, p.r);
 }
-const daily = [...days.entries()];
+const lines = [...segDays.values()].map((m) => [...m.entries()].sort((a, b) => a[0] - b[0]));
+const dayCount = new Set(line.filter((p) => !p.vu).map((p) => new Date(p.ms).toDateString())).size;
 if (line.length) {
-const end = line[line.length - 1][2];
-histStat(ctx, "DX RATING", String(end), HW - HP, C["SSS+"], true);
-histStat(ctx, "这段时间", signedInt(end - startPt[2]), HW - HP - 230, C.plat);
+const end = line[line.length - 1];
+histStat(ctx, "DX RATING", String(end.r), HW - HP, C["SSS+"], true);
+const parts = ratingParts(shifts, startPt.r, startPt.seg, end.r, end.seg);
+if (parts.length > 1) {
+histStat(ctx, "推分", `${updates.length} 次`, HW - HP - 230, C.accent);
+ctx.textAlign = "right";
+ctx.fillStyle = C.plat;
+ctx.font = f(700, 15);
+ctx.fillText(fit(ctx, "这段时间 " + fmtParts(parts), HW - HP - 690), HW - HP, 128);
+ctx.textAlign = "left";
+} else {
+histStat(ctx, "这段时间", signedInt(parts[0].d), HW - HP - 230, C.plat);
 histStat(ctx, "推分", `${updates.length} 次`, HW - HP - 400, C.accent);
+}
 }
 ctx.fillStyle = C.muted;
 ctx.font = f(500, 14);
-const fmtDay = (ms) => new Date(ms).toLocaleDateString("ja-JP");
-ctx.fillText(fit(ctx, `${range.label}${line.length ? `：${fmtDay(line[0][1])} – ${fmtDay(line[line.length - 1][1])}，${daily.length} 天有记录` : "：这段时间没有记录"}`, 640), HP, 128);
+const fmtDay = (p) => new Date(timeMs(p.t)).toLocaleDateString("ja-JP");
+ctx.fillText(fit(ctx, `${range.label}${line.length ? `：${fmtDay(line[0])} – ${fmtDay(line[line.length - 1])}，${dayCount} 天有记录` : "：这段时间没有记录"}`, 640), HP, 128);
 let y = 150;
-const oneDay = range.oneDay || daily.length <= 1;
+const oneDay = range.oneDay || dayCount <= 1;
 if (oneDay) {
 const steps = [];
 if (startPt) {
-let cur = startPt[2];
+let cur = startPt.r, seg = startPt.seg;
 steps.push({ v: cur, top: "", time: "开始", song: "" });
 for (const p of line) {
-if (p[2] > cur) steps.push({ v: p[2], top: "+" + (p[2] - cur), time: p[0].slice(11), song: p[3] || "" });
-cur = p[2];
+for (; seg < p.seg; seg++) {
+cur = shifts[seg].r;
+steps.push({ v: cur, top: "", time: mdOf(shifts[seg].t) + " 大版本更新", song: "", cut: true });
+}
+if (p.vu) continue; // 转换快照的点只用来分段
+if (p.r > cur) steps.push({ v: p.r, top: "+" + (p.r - cur), time: p.t.slice(11), song: p.n || "" });
+cur = p.r;
 }
 }
 stepChart(ctx, HP, y, HW - HP * 2, 360, steps);
-} else lineChart(ctx, HP, y, HW - HP * 2, 360, [
-{ label: "DX RATING（每天）", color: C["SSS+"], pts: daily, width: 4 },
-], { minSpan: 20, fmt: (v) => String(Math.round(v)) });
-if (!oneDay && daily.length === 1) {
+} else lineChart(ctx, HP, y, HW - HP * 2, 360, lines.map((pts, i) => (
+{ label: i ? "" : "DX RATING（每天）", color: C["SSS+"], pts, width: 4 }
+)), {
+minSpan: 20, fmt: (v) => String(Math.round(v)),
+marks: shifts.filter((s) => inRange(s.t, range)).map((s) => ({ ms: timeMs(s.t), label: mdOf(s.t) + " 大版本更新" })),
+});
+if (!oneDay && dayCount === 1) {
 ctx.fillStyle = C.muted;
 ctx.font = f(500, 16);
 ctx.textAlign = "center";
@@ -1279,13 +1370,22 @@ ctx.fillText("目前只有 1 天的记录，以后每天运行一次就能连成
 ctx.textAlign = "left";
 }
 y += 380;
-histSection(ctx, "B50 变化" + (prev ? `（${prev.t} → ${last.t}）` : ""), y, C.accent);
+const b50Title = "B50 变化" + (!prev ? "" : origin ? `（对比 ${mdOf(prev.t)} 大版本更新后的 B50 → ${last.t}）` : `（${prev.t} → ${last.t}）`);
+histSection(ctx, b50Title, y, C.accent);
 if (prev) {
 const dr = last.r - prev.r;
+let text = `DX Rating ${prev.r} → ${last.r}　${signedInt(dr)}`;
+if (origin) {
+const parts = ratingParts(shifts, origin.r, segOf(shifts, origin.t), last.r, segOf(shifts, last.t));
+const now = parts[parts.length - 1];
+text = `${fmtParts(parts.slice(0, -1))} · ${now.label} ${prev.r} → ${last.r}　${signedInt(now.d)}`;
+}
+ctx.font = f(800, 20);
+const tw = ctx.measureText(b50Title).width;
 ctx.textAlign = "right";
 ctx.font = f(800, 18);
 ctx.fillStyle = dr > 0 ? GOOD : dr < 0 ? "#ff8a8a" : C.muted;
-ctx.fillText(`DX Rating ${prev.r} → ${last.r}　${signedInt(dr)}`, HW - HP, y + 32);
+ctx.fillText(fit(ctx, text, HW - HP * 2 - tw - 24), HW - HP, y + 32);
 ctx.textAlign = "left";
 }
 y += 86;
@@ -1336,7 +1436,30 @@ ctx.fillStyle = C.muted;
 ctx.font = f(700, 15);
 ctx.fillText(onlyRating ? "这段时间没有让账号 Rating 变化的推分" : "暂无记录。达成率、FC/AP、FS/FDX、DX 分星级有提升时会记在这里", HP, y);
 }
-recent.forEach((u) => {
+const sepRow = ({ at, s }) => {
+const label = mdOf(s.t) + " 大版本更新";
+const note = at === 0 ? "更新后还没有推分，下面是更新前的推分"
+: at === recent.length ? "上面是更新后的推分（从更新后的 B50 算起），更新前没有推分"
+: "上面是更新后的推分（从更新后的 B50 算起），下面是更新前的";
+ctx.fillStyle = C.accent;
+ctx.font = f(800, 16);
+ctx.fillText(label, HP, y);
+const lw = ctx.measureText(label).width;
+ctx.fillStyle = C.muted;
+ctx.font = f(500, 13);
+ctx.textAlign = "right";
+ctx.fillText(note, HW - HP, y);
+const nw = ctx.measureText(note).width;
+ctx.textAlign = "left";
+ctx.strokeStyle = "rgba(255,255,255,0.3)";
+ctx.lineWidth = 1;
+ctx.setLineDash([6, 6]);
+ctx.beginPath(); ctx.moveTo(HP + lw + 12, y - 6); ctx.lineTo(HW - HP - nw - 12, y - 6); ctx.stroke();
+ctx.setLineDash([]);
+y += SEP_ROW;
+};
+recent.forEach((u, i) => {
+seps.filter((x) => x.at === i).forEach(sepRow);
 ctx.fillStyle = C.muted;
 ctx.font = f(500, 14);
 ctx.fillText(u.t + (u.src === "b" ? "*" : ""), HP, y);
@@ -1361,6 +1484,7 @@ ctx.fillStyle = "rgba(255,255,255,0.06)";
 ctx.fillRect(HP, y + 36, HW - HP * 2, 1);
 y += PB_ROW;
 });
+seps.filter((x) => x.at === recent.length).forEach(sepRow);
 ctx.fillStyle = C.muted;
 ctx.font = f(500, 13);
 ctx.fillText(fit(ctx, `${new Date().toLocaleString("ja-JP")}  ·  时间后的 * = 由成绩扫描发现（时间为运行书签的时间）  ·  单曲 rating 按现在的定数计算  ·  账号 Rating = 50 首单曲 rating 的合计`, HW - HP * 2), HP, H - 18);
@@ -1615,7 +1739,8 @@ player,
 latestVersion: `${latestVersion} ${versionName(latestVersion)}`,
 unknownConst: (charts || b50).filter((s) => s.played && s.const_unknown).map((s) => `${s.difficulty} [${s.kind}] ${s.title} (${s.const_unknown})`).slice(0, 100),
 idStats,
-history: { snaps: hist.snaps.length, obs: hist.obs.length, plays: hist.obs.filter((o) => o.src === "p").length, syncNote },
+history: { snaps: hist.snaps.filter((s) => !s.vu).length, obs: hist.obs.length, plays: hist.obs.filter((o) => o.src === "p").length, syncNote,
+versionShifts: hist.snaps.filter((s) => s.vu).map((s) => `${s.t} ${s.r0} → ${s.r}`) },
 playlogSample,
 playlogDetailSample,
 playMiss,
@@ -1626,7 +1751,8 @@ return hist.snaps.slice(1).map((s, i) => {
 const p0 = hist.snaps[i];
 const list = updates.filter((u) => u.t > p0.t && u.t <= s.t).map((u) => im.get(u) || {});
 const sumD = list.reduce((a, r) => a + (r.delta || 0), 0), gap = list.reduce((a, r) => a + (r.gap || 0), 0);
-return `${p0.t} → ${s.t}：快照差 ${s.r - p0.r}，推分合计 ${sumD}，差额 ${gap}`;
+const shift = s.vu ? `（到大版本更新前；更新 ${s.r0} → ${s.r}）` : "";
+return `${p0.t} → ${s.t}${shift}：快照差 ${(s.vu ? s.r0 : s.r) - p0.r}，推分合计 ${sumD}，差额 ${gap}`;
 });
 })(),
 matchLog,
@@ -1727,7 +1853,8 @@ const daysAgo = (n) => { const d = new Date(); d.setDate(d.getDate() - n); retur
 function currentRange() {
 const m = rangePref.mode;
 if (m === "last") {
-const prev = hist.snaps[hist.snaps.length - 2];
+const real = hist.snaps.filter((s) => !s.vu);
+const prev = real[real.length - 2];
 return prev ? { from: prev.t, to: "", label: "上次查询以来" } : { from: "", to: "", label: "全部" };
 }
 if (m === "today") return { from: daysAgo(0) + " 00:00", to: "", label: "今天", oneDay: true };
@@ -1752,8 +1879,9 @@ return d;
 };
 const { state, updates } = derive(hist);
 const info = card();
-info.innerHTML = `<div>${esc(syncNote)}</div><div style="color:#555">${hist.since ? "从 " + esc(hist.since) + " 开始记录 · " : ""}${hist.snaps.length} 个 Rating 快照 · ` +
-`${hist.obs.filter((o) => o.src === "p").length} 条游玩记录 · ${updates.length} 次推分</div>`;
+const shiftDays = shiftsOf().map((s) => mdOf(s.t) + " 大版本更新");
+info.innerHTML = `<div>${esc(syncNote)}</div><div style="color:#555">${hist.since ? "从 " + esc(hist.since) + " 开始记录 · " : ""}${hist.snaps.filter((s) => !s.vu).length} 个 Rating 快照 · ` +
+`${shiftDays.length ? esc(shiftDays.join(" · ")) + " · " : ""}${hist.obs.filter((o) => o.src === "p").length} 条游玩记录 · ${updates.length} 次推分</div>`;
 const row = document.createElement("div");
 row.style.cssText = "margin-top:6px;display:flex;flex-wrap:wrap;gap:6px";
 if (SYNC_URL) {
